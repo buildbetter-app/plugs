@@ -13,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/buildbetter-app/plugs/internal/core/gatestate"
 	"github.com/buildbetter-app/plugs/internal/core/model"
+	"github.com/buildbetter-app/plugs/internal/core/ontology"
 	"github.com/buildbetter-app/plugs/internal/core/port"
 	"github.com/buildbetter-app/plugs/internal/storage/driver"
 )
@@ -103,7 +105,24 @@ type prepared struct {
 	// AuthorizeBefore admits the operations prepared so far, so an
 	// unauthorized caller learns nothing about the claim state of a bead it
 	// may not modify.
-	leaseRefusal      error
+	leaseRefusal error
+	// protection is a typed generalized-ontology protection refusal of a
+	// caller operation. Like leaseRefusal it stops preparation and is
+	// released only after AuthorizeBefore admits the operations so far.
+	protection error
+	// generatedRefs counts the trailing refs of private generated gate
+	// operations. They never yield an OpResult: the public receipt keeps
+	// exactly one result per caller operation.
+	generatedRefs int
+	// guardedSubjects are caller-created subjects that acquire a generated
+	// gate in this request; seals are their generated gates.
+	guardedSubjects map[string]bool
+	seals           []gateSeal
+	// obligation is the trusted request of an obligated typed action, planned
+	// once per attempt and consumed inside the write transaction.
+	obligation        *gatestate.ObligationRequest
+	obligationHook    gatestate.ObligationHook
+	obligationLocks   []driver.LockRequest
 	release           *claimReleaseMode
 	warnings          []model.Warning
 	mutators          []string
@@ -125,6 +144,9 @@ type prepared struct {
 	checkpointReads   map[string]uint64
 	workflowHeadFence bool
 	readySort         readySortPlan
+	writer            *Writer
+	effectiveCache    map[string]ontology.Effective
+	emittedEvents     map[string][]string
 	claimOntology     port.Ontology
 	source            *SourcePublication
 	external          map[int]SourceOperation
@@ -231,7 +253,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 	if _, err := snapshot.observe(ctx, []driver.LockKey{driver.OntologySentinelLock, driver.PluginsSentinelLock}); err != nil {
 		return nil, err
 	}
-	p := &prepared{population: &w.population, snapshot: snapshot, writes: map[string]*pending{}, release: release, proposal: port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, BaseRevision: *reader.Snapshot().At, DryRun: meta.DryRun, Meta: meta, Changes: []port.Change{}}, warnings: []model.Warning{}, allocatorCursors: map[string]uint64{}, allocatorSeen: map[string]bool{}, allocatorCounts: map[string]uint64{}, maxHierarchyDepth: w.cfg.hierarchyMaxDepth}
+	p := &prepared{writer: w, population: &w.population, snapshot: snapshot, writes: map[string]*pending{}, release: release, proposal: port.ProposedChange{RequestID: meta.IdempotencyKey, Principal: by, BaseRevision: *reader.Snapshot().At, DryRun: meta.DryRun, Meta: meta, Changes: []port.Change{}}, warnings: []model.Warning{}, allocatorCursors: map[string]uint64{}, allocatorSeen: map[string]bool{}, allocatorCounts: map[string]uint64{}, maxHierarchyDepth: w.cfg.hierarchyMaxDepth}
 	if meta.Scope != nil {
 		active, err := p.nodeIdentityEnabled(ctx, w)
 		if err != nil {
@@ -269,7 +291,31 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			return nil, failure("invalid_params", "slot method supports one patch and an optional reason comment")
 		}
 	}
-	for _, op := range cs.Ops {
+	// Generated gate operations follow every caller operation. They resolve
+	// only private aliases, so no caller reference can name or imitate them,
+	// and they are exempt from the caller protections.
+	gates, planErr := w.planGeneratedGates(cs, meta)
+	if planErr != nil {
+		return nil, planErr
+	}
+	ops := cs.Ops
+	private := map[string]model.Ref{}
+	guarded := map[int]string{}
+	if len(gates) != 0 {
+		ops = make([]model.Op, 0, len(cs.Ops)+2*len(gates))
+		ops = append(ops, cs.Ops...)
+		for _, gate := range gates {
+			ops = append(ops, gate.operations()...)
+			guarded[gate.subject] = gate.subjectKey
+		}
+		p.guardedSubjects = map[string]bool{}
+	}
+	for index, op := range ops {
+		var generated *generatedGate
+		scope, setter := aliases, "request"
+		if index >= len(cs.Ops) {
+			generated, scope, setter = &gates[(index-len(cs.Ops))/2], private, GeneratedGateSetter
+		}
 		if op.Kind == model.OpClose {
 			value := *op.Close
 			value.Expect = append([]model.Precondition{}, value.Expect...)
@@ -278,8 +324,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 		var target model.Ref
 		var current *pending
 		var before json.RawMessage
+		var refusal error
 		var err error
-		if handle, _ := ctx.Value(sourceHandlerKey{}).(SourceOperationHandler); handle != nil {
+		if handle, _ := ctx.Value(sourceHandlerKey{}).(SourceOperationHandler); handle != nil && generated == nil {
 			var active *SourceOperation
 			requestedMembership := op.Create != nil && op.Create.Membership != nil
 			op, active, err = handle(ctx, op, p.sourceCoreImage)
@@ -310,7 +357,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			if protectedName(c.Type) {
 				return nil, failure("protected_record", "protected resources require their plan/apply path")
 			}
-			parent, err := p.resolveParent(ctx, c.Parent, aliases, "")
+			parent, err := p.resolveParent(ctx, c.Parent, scope, "")
 			if err != nil {
 				return nil, err
 			}
@@ -319,13 +366,33 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				return nil, failure("invalid_params", "create requires a type")
 			}
 			if c.Key != "" {
-				if _, exists := aliases[c.Key]; exists {
+				if _, exists := scope[c.Key]; exists {
 					return nil, failure("invalid_params", "duplicate create key")
 				}
 			}
 			project := c.Project
 			if project == "" {
 				project = meta.Project
+			}
+			if generated == nil {
+				refusal = p.callerProtection(w.typedLayer(project), meta.Method, op, nil)
+			} else {
+				// Generated gates allocate no private receipt: the V1 host model
+				// uses unmarked stores whose creates carry no prefix decision.
+				marked, err := p.nodeIdentityEnabled(ctx, w)
+				if err != nil {
+					return nil, err
+				}
+				if marked {
+					return nil, failure(model.CodeUnsupported, "generated gates require an unmarked ledger")
+				}
+				subject, ok := private[generated.subjectKey]
+				if !ok {
+					return nil, failure("internal_error", "generated gate has no guarded subject")
+				}
+				if generated.named {
+					c.Fields[gateNameField] = gateName(generated.relation, generated.action.Key, subject.ID)
+				}
 			}
 			var id, allocatorPrefix, allocatorExpected, allocatorChild string
 			var allocatorHash *driver.HashInput
@@ -334,6 +401,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			creationContext, e := w.creationPolicy(ctx, p, by, c)
 			if e != nil {
 				return nil, e
+			}
+			if creationContext != nil && generated != nil {
+				return nil, failure(model.CodeUnsupported, "generated gates require an unmarked ledger")
 			}
 			if creationContext != nil {
 				project = ""
@@ -414,7 +484,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				current.doc.CreatedBy = &by
 				current.doc.UpdatedAt = &createdAt
 			}
-			if err = applyFields(current, c.Fields, "request"); err != nil {
+			if err = applyFields(current, c.Fields, setter, p.effectiveOntology(current.doc.Project)); err != nil {
 				return nil, err
 			}
 			if c.TargetStatus != nil {
@@ -436,7 +506,14 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				return nil, err
 			}
 			if c.Key != "" {
-				aliases[c.Key] = target
+				scope[c.Key] = target
+			}
+			if key, ok := guarded[index]; ok && generated == nil {
+				private[key] = target
+				p.guardedSubjects[target.ID] = true
+			}
+			if generated != nil {
+				p.seals = append(p.seals, gateSeal{subject: private[generated.subjectKey], gate: target, plan: *generated})
 			}
 		} else {
 			switch op.Kind {
@@ -459,7 +536,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			default:
 				return nil, failure("invalid_params", "unsupported operation")
 			}
-			target, err = p.resolve(target, aliases)
+			target, err = p.resolve(target, scope)
 			if err != nil {
 				return nil, err
 			}
@@ -494,10 +571,17 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			if err != nil {
 				return nil, err
 			}
+			if generated == nil {
+				refusal = p.callerProtection(w.typedLayer(current.doc.Project), meta.Method, op, current)
+			}
 			var leaseErr error
-			if release != nil {
+			switch {
+			case refusal != nil:
+				// The protection refusal is released after AuthorizeBefore; the
+				// claim state of a protected node is never consulted.
+			case release != nil:
 				leaseErr = w.checkClaimRelease(ctx, p, current.doc, by, meta, release)
-			} else {
+			default:
 				leaseErr = w.checkLease(ctx, current.doc, by, meta)
 			}
 			if leaseErr != nil {
@@ -524,7 +608,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					// parent check and the caller gets forbidden instead. That
 					// fails closed; returning the lease refusal without
 					// authorization would reveal the claim.
-					_ = p.stageReparent(ctx, current, op, target, aliases)
+					_ = p.stageReparent(ctx, current, op, target, scope)
 				}
 				p.proposal.Changes = append(p.proposal.Changes, port.Change{Resource: model.ResourceRef{Kind: "bead", Ref: target}, Op: op, Before: before})
 				if err := p.refresh(); err != nil {
@@ -555,7 +639,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			}
 			switch op.Kind {
 			case model.OpReparent:
-				if err := p.stageReparent(ctx, current, op, target, aliases); err != nil {
+				if err := p.stageReparent(ctx, current, op, target, scope); err != nil {
 					return nil, err
 				}
 			case model.OpPatch:
@@ -564,12 +648,12 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 						return nil, err
 					}
 				}
-				if err = applyFields(current, op.Patch.Fields, "request"); err != nil {
+				if err = applyFields(current, op.Patch.Fields, "request", p.effectiveOntology(current.doc.Project)); err != nil {
 					return nil, err
 				}
 			case model.OpClose:
 				op.Close.Target = target
-				before, err = w.prepareClose(ctx, p, current, op.Close, aliases)
+				before, err = w.prepareClose(ctx, p, current, op.Close, scope)
 				if err != nil {
 					return nil, err
 				}
@@ -612,7 +696,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				}
 				to := op.Link.To
 				if targetKind != model.LinkTargetExternal {
-					to, e = p.resolve(to, aliases)
+					to, e = p.resolve(to, scope)
 					if e != nil {
 						return nil, e
 					}
@@ -630,8 +714,21 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				if e := p.loadLinkTarget(ctx, to, targetKind); e != nil {
 					return nil, e
 				}
+				if refusal == nil && generated == nil {
+					refusal = protectedEndpoint(w.typedLayer(current.doc.Project), current, to, targetKind)
+				}
+				if refusal != nil {
+					// A protection refusal is released only after
+					// AuthorizeBefore (see below). Nothing that depends on the
+					// stored links (endpoint conflict, missing link, mutation)
+					// may run before it, or an unauthorized caller could read
+					// protected gate state from the error.
+					break
+				}
+				linkEffective := p.effectiveOntology(current.doc.Project)
 				localParentChild := kind == "parent-child" && targetKind != model.LinkTargetExternal
-				if localParentChild && op.Kind == model.OpLink {
+				dagParentChild := isFormatGDAGParentChild(linkEffective)
+				if localParentChild && !dagParentChild && op.Kind == model.OpLink {
 					parent, e := HierarchyParent(current.doc)
 					if e != nil {
 						return nil, e
@@ -641,27 +738,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 					}
 				}
 				// The endpoint is read, not written, unless another op targets it.
-				found := -1
-				conflictingKind := ""
-				for i, link := range current.doc.Links {
-					storedTargetKind, e := link.TargetKind.Normalized()
-					if e != nil {
-						return nil, failure("ontology_guard_failed", "invalid stored link target kind")
-					}
-					if storedTargetKind != targetKind || link.To.ID != to.ID {
-						continue
-					}
-					if link.Kind == kind {
-						found = i
-						continue
-					}
-					conflictingKind = link.Kind
-					// All dependency kinds share one typed endpoint identity (B07/B11).
-					// A type change requires an explicit unlink before the link;
-					// nonblocking kinds still retain their independent graph effects.
-					if op.Kind == model.OpLink {
-						return nil, failure("ontology_guard_failed", fmt.Sprintf("dependency endpoints already have link kind %s", link.Kind))
-					}
+				found, conflictingKind, pairErr := checkFormatGLinkPairUnique(linkEffective, current, kind, to, targetKind, op.Kind)
+				if pairErr != nil {
+					return nil, pairErr
 				}
 				if op.Kind == model.OpUnlink && found < 0 && conflictingKind != "" {
 					return nil, failure("not_found", "link of the requested kind does not exist")
@@ -736,9 +815,9 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 						current.doc.Links = append(current.doc.Links[:found], current.doc.Links[found+1:]...)
 					}
 				}
-				if localParentChild {
+				if localParentChild && !dagParentChild {
 					if op.Kind == model.OpLink {
-						parent, e := p.resolveParent(ctx, &to, aliases, target.ID)
+						parent, e := p.resolveParent(ctx, &to, scope, target.ID)
 						if e != nil {
 							return nil, e
 						}
@@ -753,7 +832,7 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 				if properties != nil || op.Kind == model.OpUnlink {
 					markLinkPropertyPaths(current.setBy, kind, to, previousProperties, properties)
 				}
-				current.setBy["links"] = "request"
+				current.setBy["links"] = setter
 			case model.OpDelete:
 				current.deleted = true
 				p.hierarchyEdits = append(p.hierarchyEdits, hierarchyEdit{id: target.ID, deleted: true})
@@ -804,6 +883,19 @@ func (w *Writer) prepare(ctx context.Context, reader driver.Reader, by model.Pri
 			p.ordered = append(p.ordered, change)
 		}
 		p.proposal.Changes = append(p.proposal.Changes, change)
+		if generated != nil {
+			p.generatedRefs++
+		}
+		if refusal != nil {
+			// Stop exactly as a deferred lease refusal does: the caller sees
+			// this typed refusal only if AuthorizeBefore admits the operations
+			// prepared so far, including this one's request-level image.
+			p.protection = refusal
+			if err := p.refresh(); err != nil {
+				return nil, err
+			}
+			return p, nil
+		}
 	}
 	// Only actual operation targets belong to the write set. Reads of link
 	// endpoints remain guarded but do not gain spurious versions or revisions.
@@ -1596,7 +1688,7 @@ func (p *pending) identityTransition() (old, next string, create, changed bool) 
 	return
 }
 
-func applyFields(p *pending, fields map[string]any, setter string) error {
+func applyFields(p *pending, fields map[string]any, setter string, effective ontology.Effective) error {
 	for name, value := range fields {
 		if name == "" || strings.ContainsAny(name, "./\x00") {
 			return failure("invalid_params", "field names must be nonempty unqualified keys")
@@ -1610,14 +1702,18 @@ func applyFields(p *pending, fields map[string]any, setter string) error {
 			p.setBy["name"] = setter
 			continue
 		}
-		if name == "labels" && p.doc.Name == "" {
+		if name == "labels" && p.doc.Name == "" && (!effective.Edition2Mode() || effective.GCompatibility() != nil) {
 			if err := setLabels(p, value, setter); err != nil {
 				return err
 			}
 			continue
 		}
 		if value == nil {
-			delete(p.doc.Fields, name)
+			if effective.Edition2Mode() && effective.GFieldNullable(p.doc.Type, name) {
+				p.doc.Fields[name] = nil
+			} else {
+				delete(p.doc.Fields, name)
+			}
 		} else {
 			p.doc.Fields[name] = value
 		}
@@ -1680,7 +1776,7 @@ func (p *prepared) patches(patches []port.Patch, owner string, owns []string) er
 			if err := decode(raw, &value); err != nil {
 				return failure("invalid_params", "mutator returned invalid JSON")
 			}
-			if err := applyFields(pending, map[string]any{name: value}, owner); err != nil {
+			if err := applyFields(pending, map[string]any{name: value}, owner, p.effectiveOntology(pending.doc.Project)); err != nil {
 				return err
 			}
 		}
@@ -1838,6 +1934,13 @@ func (w *Writer) checkLease(ctx context.Context, doc Document, by model.Principa
 
 func (w *Writer) claims(p *prepared, by model.PrincipalRef, meta model.WriteMeta) error {
 	stamp := w.cfg.now().UTC()
+	handled, err := w.applyFormatGEffects(p, by, meta, stamp)
+	if err != nil {
+		return err
+	}
+	if handled {
+		return p.refresh()
+	}
 	if err := w.lifecycleTimes(p, stamp); err != nil {
 		return err
 	}
@@ -1960,7 +2063,9 @@ func (p *prepared) graph(ctx context.Context) error {
 		p.graphPreserved = true
 		return nil
 	}
-	if docs == nil {
+	pureG := p.isPureFormatGWrite()
+	hasGEdges := p.hasFormatGStructuralEdges()
+	if docs == nil && !pureG && !hasGEdges {
 		indexed, err := p.observeIndexedGraphIncoming(ctx)
 		if err != nil {
 			return err
@@ -1990,6 +2095,17 @@ func (p *prepared) graph(ctx context.Context) error {
 		}
 	}
 
+	if pureG {
+		if err := p.detachFormatGDeletedEdges(ctx, docs); err != nil {
+			return err
+		}
+		if err := p.validateFormatGStructuralEdges(ctx, docs); err != nil {
+			return err
+		}
+		p.graphValidated, err = p.graphCoverageActive(ctx)
+		return err
+	}
+
 	// A deleted bead's outgoing edges would disappear silently; require explicit
 	// unlink operations first so the change log represents each removed edge.
 	for _, pending := range p.writes {
@@ -1999,6 +2115,11 @@ func (p *prepared) graph(ctx context.Context) error {
 	}
 	if err := ValidateGraphDocuments(ctx, docs); err != nil {
 		return err
+	}
+	if hasGEdges {
+		if err := p.validateFormatGStructuralEdges(ctx, docs); err != nil {
+			return err
+		}
 	}
 	p.graphValidated, err = p.graphCoverageActive(ctx)
 	return err

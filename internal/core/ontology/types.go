@@ -11,6 +11,8 @@ import (
 	"slices"
 
 	"github.com/buildbetter-app/plugs/internal/core/model"
+
+	"github.com/buildbetter-app/plugs/internal/core/ontology/edition2"
 )
 
 type Category string
@@ -239,6 +241,12 @@ type Violation struct {
 	Field   string          `json:"field,omitempty"`
 	Guard   GuardKind       `json:"guard,omitempty"`
 	Message string          `json:"message"`
+	// Reason, Path and Action classify a provisional edition-2 refusal of an
+	// owned type (Edition2Details lifts them into public error details). An
+	// edition-1 violation leaves them empty, so its encoding is unchanged.
+	Reason string `json:"reason,omitempty"`
+	Path   string `json:"path,omitempty"`
+	Action string `json:"action,omitempty"`
 }
 
 // BeadState is an ontology view of a record, not a second storage model.
@@ -270,6 +278,15 @@ type GuardFacts struct {
 	Permission     *bool
 	SetBy          map[string]string // fields.<key> -> mutator identity
 	Touched        model.FieldSet    // trusted operation paths, including same-value status patches
+	// Action is the trusted typed action of a node.transition write
+	// (WriteMeta.Action); it is empty for every other method.
+	Action string
+	// RequestTouched lists the paths the caller's own request wrote: setter
+	// "request" plus the operation's own patch paths, even when a later
+	// operation restored the value. Trusted host writes (for example the
+	// generated gate expansion) and mutator writes are excluded. Only the
+	// edition-2 owned-type rules consult it.
+	RequestTouched model.FieldSet
 }
 
 type Effective struct {
@@ -277,6 +294,13 @@ type Effective struct {
 	degraded          map[string]bool
 	legacyTypes       map[string]Type
 	migrationRevision model.Revision
+	// edition2 is the provisional generalized-ontology V1 extension layer.
+	// It is attached by Snapshot.WithEdition2 and copied with the value.
+	edition2 *edition2.Catalog
+	// edition2G is the compiled Format-G catalog attached by
+	// Snapshot.WithEdition2G. When non-nil, the store runs exclusively in
+	// Edition-2 G mode.
+	edition2G *edition2.Catalog
 }
 
 // legacyBeadFields describes the fixed fields of the historical ledger format.
@@ -328,6 +352,9 @@ func (e Effective) LegacyBeadsRestore() Effective {
 // ForRuntime selects the field contract for the protected source's migration
 // revision. Effective.Document on the original view retains the exact declarations.
 func (e Effective) ForRuntime() Effective {
+	if e.Edition2Mode() {
+		return e
+	}
 	if !e.LegacyContract() {
 		return e
 	}
@@ -335,7 +362,12 @@ func (e Effective) ForRuntime() Effective {
 }
 
 // LegacyContract reports whether the protected source predates its cutover.
-func (e Effective) LegacyContract() bool { return e.migrationRevision == "" }
+func (e Effective) LegacyContract() bool {
+	if e.Edition2Mode() {
+		return e.gLegacyContract()
+	}
+	return e.migrationRevision == ""
+}
 
 // BeforeFieldMigration selects the historical decoder for persisted rows.
 // A record written at the cutover revision already uses the declared contract.
@@ -343,12 +375,18 @@ func (e Effective) BeforeFieldMigration(at model.Revision) bool {
 	if e.LegacyContract() {
 		return true
 	}
+	if e.migrationRevision == "" {
+		return false
+	}
 	order, err := at.Compare(e.migrationRevision)
 	return err == nil && order < 0
 }
 
 // ForStoredRevision selects the field table that encoded a persisted image.
 func (e Effective) ForStoredRevision(at model.Revision) Effective {
+	if e.Edition2Mode() {
+		return e
+	}
 	if e.BeforeFieldMigration(at) {
 		return e.LegacyBeadsRestore()
 	}
@@ -361,11 +399,17 @@ type Snapshot struct {
 	projects          map[string]Effective
 	digest            string
 	migrationRevision model.Revision
+	edition2Env       *edition2.Envelope
 }
 
 // HasEdgeKinds includes archived declarations because records using an
 // archived kind still require validation.
-func (e Effective) HasEdgeKinds() bool { return len(e.document.EdgeKinds) != 0 }
+func (e Effective) HasEdgeKinds() bool {
+	if e.Edition2Mode() {
+		return len(e.edition2G.EdgeKinds) != 0
+	}
+	return len(e.document.EdgeKinds) != 0
+}
 
 // HasEdgeKinds covers the base and every effective project override.
 func (s Snapshot) HasEdgeKinds() bool {
@@ -452,6 +496,9 @@ func unmarkedSourceProblems(doc Document, path string) []Problem {
 
 // FieldOwner returns the owner in this effective node type, if declared.
 func (e Effective) FieldOwner(typ, field string) string {
+	if e.Edition2Mode() {
+		return e.gFieldOwner(typ, field)
+	}
 	return e.document.Types[typ].Fields[field].Owner
 }
 
@@ -487,6 +534,11 @@ func (s Snapshot) Effective(project string) Effective {
 	e, ok := s.projects[project]
 	if !ok {
 		e = s.base
+		if s.edition2Env != nil && project != "" {
+			if ov := s.edition2Env.EffectiveForScope(project); ov != nil {
+				e.edition2G = ov
+			}
+		}
 	}
 	e.migrationRevision = s.migrationRevision
 	return e
@@ -496,6 +548,9 @@ func (s Snapshot) Effective(project string) Effective {
 func (s Snapshot) Digest() string { return s.digest }
 
 func (e Effective) Status(key string) (Status, bool) {
+	if e.Edition2Mode() {
+		return e.gStatus(key)
+	}
 	s, ok := e.document.Statuses[key]
 	return s, ok
 }
@@ -504,6 +559,9 @@ func (e Effective) Status(key string) (Status, bool) {
 // returned property schema and index declarations rather than assigning
 // semantics to a relation or property spelling.
 func (e Effective) EdgeKind(key string) (EdgeKind, bool) {
+	if e.Edition2Mode() {
+		return e.gEdgeKind(key)
+	}
 	kind, ok := e.document.EdgeKinds[key]
 	if !ok || kind.Archived {
 		return EdgeKind{}, false
@@ -530,6 +588,9 @@ func (e Effective) EdgeKind(key string) (EdgeKind, bool) {
 // returns that relation's pinned index definitions. Undeclared legacy kinds
 // retain their existing link semantics and acquire no property indexes.
 func (e Effective) CheckEdge(kind string, properties model.LinkProperties) ([]EdgePropertyIndex, error) {
+	if e.Edition2Mode() {
+		return e.gCheckEdge(kind, properties)
+	}
 	edge, declared := e.document.EdgeKinds[kind]
 	if !declared {
 		return nil, nil
@@ -565,11 +626,17 @@ func (e Effective) Category(status string) (Category, bool) {
 // SatisfiesBlocks evaluates a blocker in its own project's effective ontology.
 // Archival does not rewrite a stored status's category or terminal outcome.
 func (e Effective) SatisfiesBlocks(status string) bool {
+	if e.Edition2Mode() {
+		return e.gSatisfiesBlocks(status)
+	}
 	s, ok := e.Status(status)
 	return ok && s.Category.Terminal()
 }
 
 func (e Effective) SatisfiesConditionalBlocks(status string) bool {
+	if e.Edition2Mode() {
+		return e.gSatisfiesConditionalBlocks(status)
+	}
 	s, ok := e.Status(status)
 	return ok && s.Category == Completed && s.Outcome == Failure
 }
@@ -584,6 +651,9 @@ func (e Effective) Document() Document {
 // ReadyEligible supplies the status component of readiness. The service still
 // evaluates blockers, leases and its other readiness predicates.
 func (e Effective) ReadyEligible(typ, status string) bool {
+	if e.Edition2Mode() {
+		return e.gReadyEligible(typ, status)
+	}
 	t, ok := e.document.Types[typ]
 	if !ok || t.Archived || e.degraded[typ] || (t.ReadyEligible != nil && !*t.ReadyEligible) {
 		return false

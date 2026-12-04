@@ -7,8 +7,10 @@ go_library(
     visibility = ["//:__subpackages__"],
     deps = [
         "//internal/core/events",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/port",
         "//internal/core/recordimage",
@@ -24,12 +26,19 @@ go_library(
 go_test(
     name = "service_test",
     srcs = glob(["*_test.go"], exclude = ["history_sqlite_rpc_test.go", "blocked_read_test.go"]),
+    data = [
+        ":lexicon_files",
+        "//internal/core/ontology:lexicon_files",
+        "//internal/core/pipeline:lexicon_files",
+    ],
     embed = [":service"],
     tags = ["block-network", "exclusive"],
     deps = [
         "//internal/core/events",
+        "//internal/core/gatestate",
         "//internal/core/model",
         "//internal/core/ontology",
+        "//internal/core/ontology/edition2",
         "//internal/core/pipeline",
         "//internal/core/port",
         "//internal/storage/conformance",
